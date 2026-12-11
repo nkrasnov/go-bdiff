@@ -1,5 +1,5 @@
-go-bdiff
-go-bidiff.exe
+/go-bdiff
+/go-bidiff.exe
 
 # Dependency directories
 /vendor/
