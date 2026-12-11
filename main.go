@@ -81,7 +81,7 @@ func main() {
 }
 
 func createWorktree(repoDir, rev string) (string, func(), error) {
-	tmpDir, err := os.MkdirTemp("", "ssadiff-*")
+	tmpDir, err := os.MkdirTemp("", "go-bdiff-*")
 	if err != nil {
 		return "", nil, err
 	}
