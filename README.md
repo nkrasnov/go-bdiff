@@ -1,46 +1,47 @@
 # go-bdiff
 
-**Semantic behavioral diffing and blast-radius risk ranking for Go pull requests.**
+**Semantic behavioral diffing and blast-radius risk ranking for Go codebases and pull requests.**
 
-`go-bdiff` compares two Git revisions (`base` vs. `head`) at the **Static Single Assignment (`go/ssa`)** and **call-graph (`vta`)** level rather than line-by-line syntax. It helps developers reviewing large, AI-generated PRs immediately spot which functions introduced high-risk behavioral changes and which public entrypoints are impacted.
+`go-bdiff` analyzes Go code at the **Static Single Assignment (`go/ssa`)** and **Variable Type Analysis (`vta`)** call-graph level rather than line-by-line syntax. It helps developers reviewing large, AI-generated PRs—or auditing unfamiliar packages—immediately spot high-risk behavioral traits and see which public entrypoints are exposed.
+
+---
+
+## Features
+
+* **`diff` Mode (PR Behavioral Triage):** Compares two Git revisions (`base` vs. `head`) in isolated worktrees to surface semantic changes while ignoring cosmetic edits and variable renames.
+* **`scan` Mode (Codebase Hotspot Audit):** Evaluates a single snapshot or newly generated package to highlight inherent behavioral risks and high-blast-radius hubs.
+* **SSA Behavioral Profiling:**
+  * **Concurrency risks:** Goroutines spawned inside loops (detected via CFG dominance), new `go` statements, and channel sends.
+  * **Swallowed errors:** Function calls returning `error` (or concrete error types) whose values have zero downstream consumers—automatically filtering out idiomatic benign calls (`fmt.Print*`, `bytes.Buffer.Write*`, `strings.Builder.Write*`).
+  * **State mutations:** Writes to struct fields, pointer parameters, globals, or maps.
+  * **External side effects:** Calls to external packages and interface methods.
+* **Blast-Radius Ranking:** Walks the reverse `vta` call graph up to exported functions and `main` entrypoints to scale risk scores by real exposure.
+* **Flexible Reporting:** Outputs clean terminal triage lists (`text`) or collapsible PR summary tables (`markdown`).
 
 ---
 
-## Why `go-bdiff`?
-
-Line-based `git diff` struggles on large AI-generated PRs because variable renames, formatting shifts, and extracted helper functions create massive noise while hiding subtle regressions.
-
-`go-bdiff` ignores cosmetic edits and flags **semantic behavioral deltas**, multiplied by **entrypoint reachability**:
-
-* **Concurrency risks:** Goroutines spawned inside loops (via CFG dominance), new `go` statements, and channel sends.
-* **Swallowed errors:** Function calls returning `error` whose results are never checked or propagated.
-* **State mutations:** New writes to struct fields, pointer parameters, globals, or maps.
-* **External side effects:** New calls to standard-library I/O, network, database, or interface methods.
-* **Blast radius:** Reverse Variable Type Analysis (`vta`) call-graph traversal showing how many exported functions or `main` entrypoints reach the changed function.
-
----
 
 ## Installation
 
 Requires **Go 1.21+** and `git`.
 
 ```bash
-git https://github.com/nkrasnov/go-bdiff
+git clone https://github.com
 cd go-bdiff
-go build -o go-bdiff .
+go build -o go-bdiff ./cmd/go-bdiff
 ```
 
 ---
 
 ## Usage
 
-Run `go-bdiff` against any local Go repository by passing `-base` and `-head` Git revisions:
+### 1. Diff Two Git Revisions (`diff`)
+
+Compare a feature branch or PR against a base branch:
 
 ```bash
-./go-bdiff -repo=/path/to/your/repo --pkg=./path/to/package
+./go-bdiff diff -repo /path/to/repo -base main -head feature/ai-refactor
 ```
-
-### Flags
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
@@ -48,15 +49,34 @@ Run `go-bdiff` against any local Go repository by passing `-base` and `-head` Gi
 | `-base` | `HEAD~1` | Base Git revision (branch, tag, or commit SHA) |
 | `-head` | `HEAD` | Head Git revision to compare against `base` |
 | `-pkg` | `./...` | Go package pattern to analyze |
+| `-format` | `text` | Output format (`text` or `markdown`) |
+
+### 2. Audit a Single Codebase or Package (`scan`)
+
+Scan an existing repo or a brand-new AI-generated package without a base commit:
+
+```bash
+./go-bdiff scan -dir /path/to/repo -pkg ./internal/...
+```
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `-dir` | `.` | Path to the target Go module directory |
+| `-pkg` | `./...` | Go package pattern to analyze |
+| `-format` | `text` | Output format (`text` or `markdown`) |
+
+### 3. Generate Markdown for PR Comments
+
+```bash
+./go-bdiff diff -repo . -base main -head HEAD -format markdown
+```
 
 ---
 
 ## Example Output
 
 ```text
-Analyzing SSA behavioral diff: main -> feature/ai-refactor
-
-=== PR Behavioral Risk Triage (2 functions flagged) ===
+=== PR Behavioral Risk Triage (main -> feature/ai-refactor) (2 functions flagged) ===
 
 1. [MUST REVIEW FIRST | Score: 187.5] (*OrderService).Checkout (checkout.go:42)
    - +1 unchecked/swallowed error return(s)
@@ -67,28 +87,19 @@ Analyzing SSA behavioral diff: main -> feature/ai-refactor
    - +1 goroutine(s) spawned inside loop
 ```
 
-### Review Tiers
+### Review Priority Tiers
 
-* **`MUST REVIEW FIRST` (Score ≥ 60):** High-impact behavioral deltas reachable from external entrypoints.
-* **`VERIFY BEHAVIOR` (Score 20–59):** Moderate side-effect, state, or concurrency changes.
-* **`SKIM` (Score < 20):** Low-risk or test-only changes.
-
----
-
-## How It Works
-
-1. **Isolated Worktrees:** Checks out `base` and `head` into temporary detached `git worktree` directories.
-2. **SSA & VTA Construction:** Builds `*ssa.Program` (`golang.org/x/tools/go/ssa`) and a `vta` call graph for both revisions.
-3. **Behavioral Profiling:** Walks each function's basic blocks and SSA instructions to extract side effects, error-handling edges, and loop dominance.
-4. **Diff & Rank:** Computes semantic deltas per function and scales each score by its reverse call-graph reachability to exported entrypoints.
+* **`MUST REVIEW FIRST` (Score ≥ 60):** High-impact behavioral risks or deltas reachable from public entrypoints.
+* **`VERIFY BEHAVIOR` (Score 20–59):** Moderate side-effect, state mutation, or concurrency signals.
+* **`SKIM` (Score < 20):** Low-risk or test-only (`_test.go`) changes.
 
 ---
 
-## Current Limitations (MVP)
+## Current Limitations
 
-* Analyzes the full `-pkg` pattern on both revisions without incremental diff scoping.
-* Tracks direct instruction counts per function (does not yet roll up extracted private helpers).
-* Does not yet track reflection-based calls or `cgo`.
+* Analyzes the full `-pkg` pattern without incremental `git diff` package scoping yet.
+* Tracks direct instruction counts per function without transitive rollup of extracted private helpers.
+* Does not analyze reflection-based calls or `cgo`.
 
 ---
 
