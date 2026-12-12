@@ -20,19 +20,6 @@
 
 ---
 
-
-## Installation
-
-Requires **Go 1.21+** and `git`.
-
-```bash
-git clone https://github.com
-cd go-bdiff
-go build -o go-bdiff ./cmd/go-bdiff
-```
-
----
-
 ## Usage
 
 ### 1. Diff Two Git Revisions (`diff`)

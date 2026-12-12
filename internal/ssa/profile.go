@@ -10,6 +10,19 @@ import (
 	"golang.org/x/tools/go/ssa"
 )
 
+type SignalLoc struct {
+	File string
+	Line int
+	Note string // optional detail, e.g., callee name
+}
+
+func (s SignalLoc) String() string {
+	if s.Note != "" {
+		return fmt.Sprintf("%s:%d (%s)", s.File, s.Line, s.Note)
+	}
+	return fmt.Sprintf("%s:%d", s.File, s.Line)
+}
+
 type FuncProfile struct {
 	ID             string
 	Name           string
@@ -40,7 +53,7 @@ func extractProfile(prog *ssa.Program, fn *ssa.Function, targetPkgs map[string]b
 		FilePos:       relPos,
 		IsExported:    token.IsExported(fn.Name()),
 		IsTest:        strings.HasSuffix(pos.Filename, "_test.go"),
-		ExternalCalls: make(map[string]int),
+		ExternalCalls: map[string]int{},
 	}
 
 	for _, block := range fn.Blocks {
@@ -81,6 +94,18 @@ func extractProfile(prog *ssa.Program, fn *ssa.Function, targetPkgs map[string]b
 		}
 	}
 	return prof
+}
+
+func locOf(prog *ssa.Program, instr ssa.Instruction, note string) SignalLoc {
+	p := prog.Fset.Position(instr.Pos())
+	if !p.IsValid() {
+		return SignalLoc{File: "unknown", Line: 0, Note: note}
+	}
+	return SignalLoc{
+		File: filepath.Base(p.Filename),
+		Line: p.Line,
+		Note: note,
+	}
 }
 
 func isLoopBlock(b *ssa.BasicBlock) bool {

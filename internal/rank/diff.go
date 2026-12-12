@@ -3,6 +3,7 @@ package rank
 import (
 	"fmt"
 	"sort"
+	"strings"
 
 	"gtihub.com/nkrasnov/go-bdiff/internal/ssa"
 )
@@ -114,4 +115,15 @@ func sortFindings(findings []Finding) {
 	sort.Slice(findings, func(i, j int) bool {
 		return findings[i].Score > findings[j].Score
 	})
+}
+
+func formatLocs(locs []ssa.SignalLoc) string {
+	if len(locs) == 0 {
+		return ""
+	}
+	parts := make([]string, len(locs))
+	for i, l := range locs {
+		parts[i] = l.String()
+	}
+	return " [" + strings.Join(parts, ", ") + "]"
 }
