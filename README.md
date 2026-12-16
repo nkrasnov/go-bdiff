@@ -1,94 +1,120 @@
 # go-bdiff
 
-**Semantic behavioral diffing and blast-radius risk ranking for Go codebases and pull requests.**
+**Behavioral risk triage and blast-radius ranking for Go codebases and pull requests.**
 
-`go-bdiff` analyzes Go code at the **Static Single Assignment (`go/ssa`)** and **Variable Type Analysis (`vta`)** call-graph level rather than line-by-line syntax. It helps developers reviewing large, AI-generated PRs—or auditing unfamiliar packages—immediately spot high-risk behavioral traits and see which public entrypoints are exposed.
+`go-bdiff` analyzes Go at the Static Single Assignment (`go/ssa`) level and ranks changes by **review priority** — telling a reviewer (human or AI) which functions to read first and how far their behavior can ripple. It's built for the era where AI writes most of the code: it surfaces the changes a tired reviewer would otherwise skim past.
 
----
+## What it does
 
-## Features
+- **`diff`** — compares two Git revisions and reports `added` / `removed` / `renamed` / `changed` functions, ranked by risk.
+- **`scan`** — audits a single snapshot for inherent behavioral hotspots.
+- **Signals** — swallowed errors, goroutines in loops, panics, state mutation, external side effects, and *value changes* (constants, operators, timeouts, URLs).
+- **Blast radius** — which entrypoints (HTTP handlers, gRPC methods, CLI commands, `main`, exported API) can reach a change, plus the changed package's architectural **impact** (fan-in band).
+- **Tiers, not scores** — every finding lands in `MUST REVIEW` / `VERIFY` / `SKIM`, derived from a documented severity × exposure/impact table ([ADR-0004](docs/adr/0004-ordinal-tier-ranking.md)).
+- **Machine output** — `text`, `markdown`, `json`, and `sarif` (for GitHub code scanning).
+- **CI gate** — exit code `2` when findings meet a configurable `-gate` tier.
 
-* **`diff` Mode (PR Behavioral Triage):** Compares two Git revisions (`base` vs. `head`) in isolated worktrees to surface semantic changes while ignoring cosmetic edits and variable renames.
-* **`scan` Mode (Codebase Hotspot Audit):** Evaluates a single snapshot or newly generated package to highlight inherent behavioral risks and high-blast-radius hubs.
-* **SSA Behavioral Profiling:**
-  * **Concurrency risks:** Goroutines spawned inside loops (detected via CFG dominance), new `go` statements, and channel sends.
-  * **Swallowed errors:** Function calls returning `error` (or concrete error types) whose values have zero downstream consumers—automatically filtering out idiomatic benign calls (`fmt.Print*`, `bytes.Buffer.Write*`, `strings.Builder.Write*`).
-  * **State mutations:** Writes to struct fields, pointer parameters, globals, or maps.
-  * **External side effects:** Calls to external packages and interface methods.
-* **Blast-Radius Ranking:** Walks the reverse `vta` call graph up to exported functions and `main` entrypoints to scale risk scores by real exposure.
-* **Flexible Reporting:** Outputs clean terminal triage lists (`text`) or collapsible PR summary tables (`markdown`).
+## Install
 
----
+```bash
+go install github.com/nkrasnov/go-bdiff/cmd/go-bdiff@latest
+```
 
 ## Usage
 
-### 1. Diff Two Git Revisions (`diff`)
-
-Compare a feature branch or PR against a base branch:
+### Diff two revisions
 
 ```bash
-./go-bdiff diff -repo /path/to/repo -base main -head feature/ai-refactor
+go-bdiff diff -repo /path/to/repo -base main -head feature/ai-refactor
+```
+
+### Audit a single snapshot
+
+```bash
+go-bdiff scan -dir /path/to/repo -pkg ./internal/...
+```
+
+### Output formats
+
+```bash
+go-bdiff diff -repo . -base main -head HEAD -format markdown   # PR comment
+go-bdiff diff -repo . -base main -head HEAD -format json       # machine output
+go-bdiff diff -repo . -base main -head HEAD -format sarif      # GitHub code scanning
+```
+
+### Gate a CI run
+
+```bash
+go-bdiff diff -repo . -base main -head HEAD -gate must
+# exit 0 = clean · exit 2 = findings at/above the gate · exit 1 = error
+```
+
+The gate can also live in a `.go-bdiff.yml` at the repo root (the `-gate` flag overrides it):
+
+```yaml
+gate: verify
 ```
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
-| `-repo` | `.` | Path to the target Git repository |
-| `-base` | `HEAD~1` | Base Git revision (branch, tag, or commit SHA) |
-| `-head` | `HEAD` | Head Git revision to compare against `base` |
-| `-pkg` | `./...` | Go package pattern to analyze |
-| `-format` | `text` | Output format (`text` or `markdown`) |
+| `-repo` | `.` | Path to the target Git repository (`diff`) |
+| `-base` / `-head` | `HEAD~1` / `HEAD` | Revisions to compare (`diff`) |
+| `-dir` | `.` | Path to the Go module directory (`scan`) |
+| `-pkg` | `./...` | Go package pattern |
+| `-format` | `text` | `text`, `markdown`, `json`, or `sarif` |
+| `-gate` | `off` | `off`, `skim`, `verify`, or `must` |
 
-### 2. Audit a Single Codebase or Package (`scan`)
+## Tiers
 
-Scan an existing repo or a brand-new AI-generated package without a base commit:
+| Tier | Meaning |
+| :--- | :--- |
+| **MUST REVIEW** | a CRITICAL signal, or a HIGH signal reachable from an entrypoint in a hub/foundation package |
+| **VERIFY** | any other HIGH signal, or a MEDIUM signal reachable from an entrypoint |
+| **SKIM** | a MEDIUM signal that is internal-only |
 
-```bash
-./go-bdiff scan -dir /path/to/repo -pkg ./internal/...
-```
-
-| Flag | Default | Description |
-| :--- | :--- | :--- |
-| `-dir` | `.` | Path to the target Go module directory |
-| `-pkg` | `./...` | Go package pattern to analyze |
-| `-format` | `text` | Output format (`text` or `markdown`) |
-
-### 3. Generate Markdown for PR Comments
-
-```bash
-./go-bdiff diff -repo . -base main -head HEAD -format markdown
-```
-
----
-
-## Example Output
+## Example output
 
 ```text
-=== PR Behavioral Risk Triage (main -> feature/ai-refactor) (2 functions flagged) ===
+=== Behavioral Risk Triage (3 functions flagged) ===
 
-1. [MUST REVIEW FIRST | Score: 187.5] (*OrderService).Checkout (checkout.go:42)
+1. [MUST REVIEW FIRST] pkg.(*OrderService).Checkout (checkout.go:42) [changed]
    - +1 unchecked/swallowed error return(s)
    - New external/interface call: (*sql.DB).Exec
-   - Blast radius (2 entrypoints): HandleCheckoutHTTP, RunBatchOrders
-
-2. [VERIFY BEHAVIOR | Score: 40.0] (*Worker).syncCache (worker.go:88)
-   - +1 goroutine(s) spawned inside loop
+   - Blast radius (2 entrypoints): pkg.(*Server).handleCheckout, pkg.main
+   - Impact: hub
+   - Value changes:
+      + const:time.Duration:1000000 (duration) @ checkout.go:45
 ```
 
-### Review Priority Tiers
+## GitHub Action
 
-* **`MUST REVIEW FIRST` (Score ≥ 60):** High-impact behavioral risks or deltas reachable from public entrypoints.
-* **`VERIFY BEHAVIOR` (Score 20–59):** Moderate side-effect, state mutation, or concurrency signals.
-* **`SKIM` (Score < 20):** Low-risk or test-only (`_test.go`) changes.
+A reusable composite action lives in [`action.yml`](action.yml) — it posts the triage as a PR comment and fails when the gate is exceeded. In another repo:
 
----
+```yaml
+on:
+  pull_request:
 
-## Current Limitations
+jobs:
+  triage:
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: nkrasnov/go-bdiff@main
+        with:
+          gate: verify
+```
 
-* Analyzes the full `-pkg` pattern without incremental `git diff` package scoping yet.
-* Tracks direct instruction counts per function without transitive rollup of extracted private helpers.
-* Does not analyze reflection-based calls or `cgo`.
+## Documentation
 
----
+- [`docs/adr/`](docs/adr/) — design decisions (scope, matching, entrypoints, ranking).
+
+## Limitations
+
+- `diff` is **signal-based triage, not a proof of semantic equivalence** (see [ADR-0001](docs/adr/0001-behavioral-risk-triage-not-semantic-diff.md)). It does not analyze reflection, `cgo`, or `unsafe`.
+- Race detection is out of scope — use `go test -race`.
+- Methods on *unexported* types are not analyzed (a `go/ssa` loader limitation).
 
 ## License
 

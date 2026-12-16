@@ -1,26 +1,45 @@
 package ssa
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"go/token"
 	"go/types"
 	"path/filepath"
-	"strings"
 
 	"golang.org/x/tools/go/ssa"
 )
 
-type SignalLoc struct {
-	File string
-	Line int
-	Note string // optional detail, e.g., callee name
+// ValueFact identifies a value-bearing instruction for cross-revision diffing.
+type ValueFact struct {
+	ID  string // normalized identity, e.g. "const:untyped int:50" or "binop:>"
+	Pos string // file:line
 }
 
-func (s SignalLoc) String() string {
-	if s.Note != "" {
-		return fmt.Sprintf("%s:%d (%s)", s.File, s.Line, s.Note)
+// ImpactBand is the architectural centrality band of a function's package,
+// derived from in-repo import fan-in.
+type ImpactBand string
+
+const (
+	ImpactLeaf       ImpactBand = "leaf"
+	ImpactShared     ImpactBand = "shared"
+	ImpactHub        ImpactBand = "hub"
+	ImpactFoundation ImpactBand = "foundation"
+)
+
+// impactBand maps an import fan-in count to a centrality band.
+func impactBand(fanIn int) ImpactBand {
+	switch {
+	case fanIn >= 20:
+		return ImpactFoundation
+	case fanIn >= 6:
+		return ImpactHub
+	case fanIn >= 2:
+		return ImpactShared
+	default:
+		return ImpactLeaf
 	}
-	return fmt.Sprintf("%s:%d", s.File, s.Line)
 }
 
 type FuncProfile struct {
@@ -29,7 +48,6 @@ type FuncProfile struct {
 	PkgPath        string
 	FilePos        string
 	IsExported     bool
-	IsTest         bool
 	ExternalCalls  map[string]int
 	StateStores    int
 	MapUpdates     int
@@ -40,6 +58,10 @@ type FuncProfile struct {
 	BranchCount    int
 	SwallowedErrs  int
 	Entrypoints    []string
+	EntrypointKind string               // "" or "main"/"http"/"grpc"/"cli"/"exported"
+	Impact         ImpactBand           // architectural centrality band
+	Fingerprint    string               // structural identity, stable under rename/move
+	ValueFacts     map[string]ValueFact // value-bearing instructions (constants, operators)
 }
 
 func extractProfile(prog *ssa.Program, fn *ssa.Function, targetPkgs map[string]bool) *FuncProfile {
@@ -52,8 +74,10 @@ func extractProfile(prog *ssa.Program, fn *ssa.Function, targetPkgs map[string]b
 		PkgPath:       fn.Pkg.Pkg.Path(),
 		FilePos:       relPos,
 		IsExported:    token.IsExported(fn.Name()),
-		IsTest:        strings.HasSuffix(pos.Filename, "_test.go"),
 		ExternalCalls: map[string]int{},
+		EntrypointKind: entrypointLabel(fn),
+		ValueFacts:    map[string]ValueFact{},
+		Fingerprint:   structuralFingerprint(fn),
 	}
 
 	for _, block := range fn.Blocks {
@@ -66,7 +90,7 @@ func extractProfile(prog *ssa.Program, fn *ssa.Function, targetPkgs map[string]b
 			case *ssa.Panic:
 				prof.Panics++
 			case *ssa.Store:
-				if _, isAlloc := v.Addr.(*ssa.Alloc); !isAlloc {
+				if !localAddr(v.Addr) {
 					prof.StateStores++
 				}
 			case *ssa.MapUpdate:
@@ -77,6 +101,11 @@ func extractProfile(prog *ssa.Program, fn *ssa.Function, targetPkgs map[string]b
 				prof.Goroutines++
 				if inLoop {
 					prof.LoopGoroutines++
+				}
+			case *ssa.BinOp:
+				id := "binop:" + v.Op.String()
+				if _, ok := prof.ValueFacts[id]; !ok {
+					prof.ValueFacts[id] = ValueFact{ID: id, Pos: posOf(prog, v)}
 				}
 			case *ssa.Call:
 				if callee := v.Call.StaticCallee(); callee != nil && callee.Pkg != nil {
@@ -91,21 +120,66 @@ func extractProfile(prog *ssa.Program, fn *ssa.Function, targetPkgs map[string]b
 					prof.SwallowedErrs++
 				}
 			}
+
+			// Constants are values, not instructions, so capture them from
+			// whatever instruction consumes them as an operand.
+			for _, r := range instr.Operands(nil) {
+				if r == nil || *r == nil {
+					continue
+				}
+				if c, ok := (*r).(*ssa.Const); ok && c != nil && c.Value != nil {
+					id := "const:" + c.Type().String() + ":" + c.Value.String()
+					if _, ok := prof.ValueFacts[id]; !ok {
+						prof.ValueFacts[id] = ValueFact{ID: id, Pos: posOf(prog, instr)}
+					}
+				}
+			}
 		}
 	}
 	return prof
 }
 
-func locOf(prog *ssa.Program, instr ssa.Instruction, note string) SignalLoc {
+func posOf(prog *ssa.Program, instr ssa.Instruction) string {
 	p := prog.Fset.Position(instr.Pos())
 	if !p.IsValid() {
-		return SignalLoc{File: "unknown", Line: 0, Note: note}
+		return "unknown:0"
 	}
-	return SignalLoc{
-		File: filepath.Base(p.Filename),
-		Line: p.Line,
-		Note: note,
+	return fmt.Sprintf("%s:%d", filepath.Base(p.Filename), p.Line)
+}
+
+// localAddr reports whether addr is rooted in an ssa.Alloc — function-local
+// scratch memory (locals, varargs arrays, freshly built structs) — rather than
+// an external location such as a parameter field, a global, or a dereference.
+func localAddr(addr ssa.Value) bool {
+	switch a := addr.(type) {
+	case *ssa.Alloc:
+		return true
+	case *ssa.IndexAddr:
+		return localAddr(a.X)
+	case *ssa.FieldAddr:
+		return localAddr(a.X)
+	default:
+		return false
 	}
+}
+
+func structuralFingerprint(fn *ssa.Function) string {
+	h := sha256.New()
+	sig := fn.Signature
+	fmt.Fprintf(h, "params=%d results=%d\n", sig.Params().Len(), sig.Results().Len())
+	for i := 0; i < sig.Params().Len(); i++ {
+		fmt.Fprintf(h, "p:%s\n", sig.Params().At(i).Type().String())
+	}
+	for i := 0; i < sig.Results().Len(); i++ {
+		fmt.Fprintf(h, "r:%s\n", sig.Results().At(i).Type().String())
+	}
+	for _, b := range fn.Blocks {
+		for _, instr := range b.Instrs {
+			fmt.Fprintf(h, "%T\n", instr)
+		}
+		fmt.Fprintln(h, "--")
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 func isLoopBlock(b *ssa.BasicBlock) bool {

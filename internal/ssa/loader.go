@@ -1,6 +1,7 @@
 package ssa
 
 import (
+	"context"
 	"fmt"
 	"strings"
 
@@ -10,9 +11,10 @@ import (
 	"golang.org/x/tools/go/ssa/ssautil"
 )
 
-func AnalyzeDir(dir, pattern string) (map[string]*FuncProfile, error) {
+func AnalyzeDir(ctx context.Context, dir, pattern string) (map[string]*FuncProfile, error) {
 	cfg := &packages.Config{
-		Dir: dir,
+		Context: ctx,
+		Dir:     dir,
 		Mode: packages.NeedName | packages.NeedFiles | packages.NeedCompiledGoFiles |
 			packages.NeedImports | packages.NeedDeps | packages.NeedTypes |
 			packages.NeedSyntax | packages.NeedTypesInfo | packages.NeedModule,
@@ -37,6 +39,19 @@ func AnalyzeDir(dir, pattern string) (map[string]*FuncProfile, error) {
 		}
 	}
 
+	// Count in-repo import fan-in for each target package.
+	fanIn := make(map[string]int)
+	for _, p := range pkgs {
+		if !targetPkgs[p.PkgPath] {
+			continue
+		}
+		for _, imp := range p.Imports {
+			if targetPkgs[imp.PkgPath] {
+				fanIn[imp.PkgPath]++
+			}
+		}
+	}
+
 	allFuncs := ssautil.AllFunctions(prog)
 	cg := vta.CallGraph(allFuncs, nil)
 
@@ -51,6 +66,7 @@ func AnalyzeDir(dir, pattern string) (map[string]*FuncProfile, error) {
 			continue
 		}
 		prof := extractProfile(prog, fn, targetPkgs)
+		prof.Impact = impactBand(fanIn[fn.Pkg.Pkg.Path()])
 		profiles[prof.ID] = prof
 		fnMap[fn] = prof
 	}

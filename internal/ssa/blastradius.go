@@ -1,7 +1,6 @@
 package ssa
 
 import (
-	"go/token"
 	"sort"
 
 	"golang.org/x/tools/go/callgraph"
@@ -21,8 +20,8 @@ func computeBlastRadius(cg *callgraph.Graph, fnMap map[*ssa.Function]*FuncProfil
 				return
 			}
 			visited[n] = true
-			if n.Func != nil && n.Func.Pkg != nil && targetPkgs[n.Func.Pkg.Pkg.Path()] {
-				if token.IsExported(n.Func.Name()) || n.Func.Name() == "main" {
+			if n != node && n.Func != nil && n.Func.Pkg != nil && targetPkgs[n.Func.Pkg.Pkg.Path()] {
+				if entrypointLabel(n.Func) != "" {
 					prof.Entrypoints = append(prof.Entrypoints, n.Func.RelString(nil))
 				}
 			}

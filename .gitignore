@@ -1,6 +1,19 @@
+/go-bdiff
+/go-bdiff.exe
 /cmd/go-bdiff/go-bdiff
 /cmd/go-bdiff/go-bdiff.exe
 
 # Dependency directories
 /vendor/
 
+# Local build/module caches
+/.cache/
+
+
+# Notes
+
+/TODO.md
+/CONTEXT.md
+/action.yml
+/.github/
+/docs/REVIEW.md
